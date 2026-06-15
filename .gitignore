@@ -1,0 +1,57 @@
+# Local hidden tool/editor files
+.*
+!.gitignore
+
+# IDE and editor settings
+.idea/
+.vscode/
+*.iml
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local environment variables
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+
+# Data files and generated preprocessing outputs
+data/raw/
+data/processed/
+data/interim/
+*.csv
+*.tsv
+*.jsonl
+
+# Model checkpoints, logs, and experiment outputs
+models/
+logs/
+runs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pkl
+*.joblib
+
+# Generated vocabulary / temporary outputs
+src/vocab.txt
+vocab.txt
+*.tmp
+*.bak
