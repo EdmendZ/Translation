@@ -1,180 +1,355 @@
-# 代码逻辑详解
+# 代码逻辑说明
 
-本文档说明当前英中翻译项目的代码结构、类、方法、关键变量，以及它们之间的调用关系。项目目前处于基础模块阶段：已经包含路径配置、语料读取/划分、中文字符级分词和词表编码能力。
+本文档说明当前项目的**核心代码关系**：路径配置、数据预处理、分词器、数据集、Transformer 模型和训练入口。
 
-## 1. 项目结构
+当前项目目标是构建一个入门版中译英 Transformer 训练链路：
 
 ```text
-translation/
-├── main.py              # 项目入口示例
-├── src/
-│   ├── __init__.py      # 标记 src 为 Python 包
-│   ├── config.py        # 统一管理数据、模型、日志等目录路径
-│   ├── process.py       # 读取英中平行语料并划分训练/测试集
-│   └── tokenizer.py     # 分词器基类与中文字符级分词器
-├── data/                # 数据目录，原始/处理后数据通常不提交 GitHub
-├── models/              # 模型权重目录，通常不提交 GitHub
-├── logs/                # 日志目录，通常不提交 GitHub
-└── .gitignore           # 控制哪些文件不上传到 GitHub
+原始英中平行语料 -> 构建词表 -> 编码成 token id -> DataLoader -> Transformer 模型初始化/训练
 ```
 
-## 2. 模块功能总览
+---
 
-| 文件 | 类型 | 主要功能 |
+## 1. 当前核心模块总览
+
+```mermaid
+flowchart TD
+    A[src/config.py<br/>路径/训练/模型配置] --> B[src/process.py<br/>数据预处理]
+    A --> C[src/dataset.py<br/>Dataset/DataLoader]
+    A --> D[src/model.py<br/>Transformer 模型]
+    A --> E[src/train.py<br/>训练入口]
+
+    F[src/tokenizer.py<br/>分词/词表/token id] --> B
+    F --> E
+
+    B --> G[models/zh_vocab.txt]
+    B --> H[models/en_vocab.txt]
+    B --> I[data/processed/train.jsonl]
+    B --> J[data/processed/test.jsonl]
+
+    I --> C
+    J --> C
+    C --> K[encoder_inputs]
+    C --> L[decoder_inputs]
+    C --> M[labels]
+
+    G --> E
+    H --> E
+    E --> D
+    K --> D
+    L --> D
+    D --> N[logits<br/>batch_size × tgt_len × en_vocab_size]
+```
+
+| 模块 | 核心作用 | 关键输出/对象 |
 | --- | --- | --- |
-| `main.py` | 入口脚本 | 提供一个最小运行入口，当前用于确认项目入口可执行。 |
-| `src/config.py` | 配置模块 | 统一定义项目根目录、数据目录、模型目录、日志目录。 |
-| `src/process.py` | 数据处理模块 | 读取 `data/raw/cmn.txt`，抽取英文和中文两列，并划分训练集/测试集。 |
-| `src/tokenizer.py` | 分词模块 | 定义分词器基类 `BaseTokenizer` 和中文字符级分词器 `ChineseTokenizer`。 |
-| `src/__init__.py` | 包标记文件 | 让 `src` 可以作为 Python 包被导入。 |
+| `src/config.py` | 集中管理路径、训练参数、模型参数 | `DATA_DIR`、`MODELS_DIR`、`BATCH_SIZE`、`DIM_MODEL` 等 |
+| `src/tokenizer.py` | 构建词表，完成文本、token、id 之间的转换 | `ChineseTokenizer`、`EnglishTokenizer`、`vocab_size` |
+| `src/process.py` | 读取原始语料，划分数据集，构建词表，保存 id 数据 | `zh_vocab.txt`、`en_vocab.txt`、`train.jsonl`、`test.jsonl` |
+| `src/dataset.py` | 读取 id 数据，构造 encoder/decoder 输入和 label | `encoder_inputs`、`decoder_inputs`、`labels` |
+| `src/model.py` | 定义 Transformer 中译英模型 | `TranslationModel` |
+| `src/train.py` | 加载词表、创建模型、创建 DataLoader、初始化 loss 和 optimizer | `model`、`dataloader`、`loss_fn`、`optimizer` |
 
-## 3. 类表
+---
 
-当前项目中主要类都在 `src/tokenizer.py`。
+## 2. 配置模块：`src/config.py`
 
-| 类名 | 父类 | 位置 | 作用 |
-| --- | --- | --- | --- |
-| `BaseTokenizer` | 无 | `src/tokenizer.py` | 分词器基类。负责词表管理、token/id 映射、编码、解码等通用逻辑。 |
-| `ChineseTokenizer` | `BaseTokenizer` | `src/tokenizer.py` | 中文字符级分词器。实现中文句子的切分和还原规则。 |
+`config.py` 把项目中会被多个模块复用的路径和超参数集中放在一起。
 
-### 类之间关系图
+### 2.1 路径参数
+
+| 变量 | 当前值/来源 | 作用 |
+| --- | --- | --- |
+| `ROOT_DIR` | `Path(__file__).resolve().parents[1]` | 项目根目录。 |
+| `DATA_DIR` | `ROOT_DIR / 'data'` | 数据目录，包含 `raw/` 和 `processed/`。 |
+| `MODELS_DIR` | `ROOT_DIR / 'models'` | 当前用于保存词表，后续也可保存模型 checkpoint。 |
+| `LOGS_DIR` | `ROOT_DIR / 'logs'` | 日志输出目录。 |
+
+### 2.2 训练参数
+
+| 变量 | 当前值 | 作用 |
+| --- | --- | --- |
+| `BATCH_SIZE` | `64` | `DataLoader` 每个 batch 的样本数。 |
+| `LEARNING_RATE` | `1e-3` | Adam 优化器学习率。 |
+
+### 2.3 模型参数
+
+| 变量 | 当前值 | 作用 |
+| --- | --- | --- |
+| `DIM_MODEL` | `256` | embedding、位置编码、Transformer 隐藏状态维度。 |
+| `NUM_HEAD` | `4` | 多头注意力 head 数，要求 `DIM_MODEL` 能被它整除。 |
+| `NUM_ENCODER_LAYERS` | `2` | Transformer encoder 层数。 |
+| `NUM_DECODER_LAYERS` | `2` | Transformer decoder 层数。 |
+| `DIM_FEEDFORWARD` | `4 * DIM_MODEL` | Transformer 前馈网络隐藏层维度。 |
+
+---
+
+## 3. 分词器模块：`src/tokenizer.py`
+
+### 3.1 类关系
 
 ```mermaid
 classDiagram
     class BaseTokenizer {
-        +pad_token: str
-        +unk_token: str
-        +sos_token: str
-        +eos_token: str
-        +vocab: list[str]
-        +word2id: dict[str, int]
-        +id2word: dict[int, str]
-        +build_vocab(sentences, vocab_file) void
-        +from_vocab(vocab_file) BaseTokenizer
-        +tokenize(sentence) list[str]
-        +detokenize(tokens) str
-        +encode(sentence) list[int]
-        +decode(token_ids) str
+        +pad_token
+        +unk_token
+        +sos_token
+        +eos_token
+        +vocab
+        +vocab_size
+        +word2id
+        +id2word
+        +pad_token_id
+        +unk_token_id
+        +sos_token_id
+        +eos_token_id
+        +__len__()
+        +build_vocab()
+        +from_vocab()
+        +tokenize()
+        +detokenize()
+        +encode()
+        +decode()
     }
 
     class ChineseTokenizer {
-        +tokenize(sentence) list[str]
-        +detokenize(tokens) str
+        +tokenize()
+        +detokenize()
+    }
+
+    class EnglishTokenizer {
+        +tokenizer
+        +detokenizer
+        +tokenize()
+        +detokenize()
     }
 
     BaseTokenizer <|-- ChineseTokenizer
+    BaseTokenizer <|-- EnglishTokenizer
 ```
 
-### 类职责说明
+### 3.2 `BaseTokenizer` 的职责
 
-#### `BaseTokenizer`
+`BaseTokenizer` 负责所有语言都通用的部分：
 
-`BaseTokenizer` 不关心具体语言如何分词，它只负责所有分词器都需要的通用能力：
+1. 保存词表：`self.vocab`；
+2. 保存词表大小：`self.vocab_size`；
+3. 建立 token 到 id 的映射：`self.word2id`；
+4. 建立 id 到 token 的映射：`self.id2word`；
+5. 保存特殊 token 的 id；
+6. 提供 `build_vocab()` / `from_vocab()` / `encode()` / `decode()`。
 
-1. 保存词表；
-2. 建立 token 到 id 的映射；
-3. 建立 id 到 token 的映射；
-4. 根据句子集合生成词表文件；
-5. 从词表文件加载分词器；
-6. 把句子编码成 id 列表；
-7. 把 id 列表解码成句子。
+核心初始化逻辑：
 
-其中 `tokenize()` 和 `detokenize()` 是留给子类实现的接口。因为中文、英文、子词分词等规则不同，基类不能直接决定具体切分方式。
+```python
+self.vocab = vocab_list
+self.vocab_size = len(self.vocab)
+self.word2id = {word: id for id, word in enumerate(self.vocab)}
+self.id2word = {id: word for id, word in enumerate(self.vocab)}
 
-#### `ChineseTokenizer`
+self.pad_token_id = self.word2id.get(self.pad_token)
+self.unk_token_id = self.word2id.get(self.unk_token)
+self.sos_token_id = self.word2id.get(self.sos_token)
+self.eos_token_id = self.word2id.get(self.eos_token)
+```
 
-`ChineseTokenizer` 继承 `BaseTokenizer`，只补充中文相关的分词规则：
+| 属性 | 作用 |
+| --- | --- |
+| `vocab` | 完整 token 列表，下标就是 token id。 |
+| `vocab_size` | 词表大小，用于创建 `nn.Embedding` 和输出层。 |
+| `word2id` | 编码时使用：`token -> id`。 |
+| `id2word` | 解码时使用：`id -> token`。 |
+| `pad_token_id` | padding token 的 id。当前 `<pad>` 固定在词表第 0 位。 |
+| `unk_token_id` | 未登录 token 的兜底 id。 |
+| `sos_token_id` | 句子开始 token 的 id。 |
+| `eos_token_id` | 句子结束 token 的 id。 |
 
-- `tokenize()`：把中文句子按字符切分；
-- `detokenize()`：把字符列表直接拼回字符串。
+### 3.3 为什么有 `__len__()`
+
+当前 `BaseTokenizer` 实现了：
+
+```python
+def __len__(self) -> int:
+    return self.vocab_size
+```
+
+因此下面两种写法等价：
+
+```python
+len(zh_tokenizer)
+zh_tokenizer.vocab_size
+```
+
+这可以解决训练阶段常见的词表大小读取问题，例如创建模型时需要：
+
+```python
+zh_vocab_size = zh_tokenizer.vocab_size
+en_vocab_size = en_tokenizer.vocab_size
+```
+
+### 3.4 词表构建：`build_vocab()`
+
+```mermaid
+sequenceDiagram
+    participant P as process.py
+    participant T as Tokenizer 类
+    participant F as vocab.txt
+
+    P->>T: build_vocab(sentences, vocab_file)
+    loop 每个句子
+        T->>T: tokenize(sentence)
+        T->>T: unique_tokens.update(tokens)
+    end
+    T->>T: 加入 <pad>/<unk>/<sos>/<eos>
+    T->>T: sorted(unique_tokens)
+    T->>F: 写入词表文件
+```
+
+当前词表顺序：
+
+```python
+[pad, unk, sos, eos] + sorted(unique_tokens)
+```
+
+这样做有两个好处：
+
+1. 特殊 token id 稳定：
+   - `<pad>` 通常是 `0`；
+   - `<unk>` 通常是 `1`；
+   - `<sos>` 通常是 `2`；
+   - `<eos>` 通常是 `3`。
+2. 普通 token 排序后写入，避免 `set` 随机顺序导致每次运行词表 id 大幅变化。
+
+### 3.5 从词表加载：`from_vocab()`
+
+```python
+text = vocab_file.read_text(encoding='utf-8')
+vocab_list = text.splitlines()
+return cls(vocab_list)
+```
+
+`return cls(vocab_list)` 的意思是：
+
+> 谁调用 `from_vocab()`，就创建谁的实例。
 
 例如：
 
-```text
-我爱北京 -> 我 / 爱 / 北 / 京
+```python
+ChineseTokenizer.from_vocab(MODELS_DIR / 'zh_vocab.txt')
 ```
 
-## 4. 方法表
+等价于：
 
-| 方法/函数 | 所属文件 | 所属类 | 输入 | 输出 | 功能 |
-| --- | --- | --- | --- | --- | --- |
-| `print_hi(name)` | `main.py` | 无 | `name: str` | `None` | 打印项目启动提示。 |
-| `process()` | `src/process.py` | 无 | 无 | `None` | 读取英中语料，删除缺失值，划分训练集和测试集。 |
-| `BaseTokenizer.__init__(vocab_list)` | `src/tokenizer.py` | `BaseTokenizer` | `vocab_list: list[str]` | tokenizer 实例 | 初始化词表、`word2id`、`id2word` 和特殊 token id。 |
-| `BaseTokenizer.build_vocab(sentences, vocab_file)` | `src/tokenizer.py` | `BaseTokenizer` 类方法 | `sentences: list[str]`，`vocab_file: Path` | `None` | 从句子列表中统计 token，加入特殊 token，并写入词表文件。 |
-| `BaseTokenizer.from_vocab(vocab_file)` | `src/tokenizer.py` | `BaseTokenizer` 类方法 | `vocab_file: Path` | tokenizer 实例 | 从词表文件读取 token 列表，并创建分词器实例。 |
-| `BaseTokenizer.tokenize(sentence)` | `src/tokenizer.py` | `BaseTokenizer` 类方法 | `sentence: str` | `list[str]` | 抽象接口。负责把句子切成 token，必须由子类实现。 |
-| `BaseTokenizer.detokenize(tokens)` | `src/tokenizer.py` | `BaseTokenizer` | `tokens: list[str]` | `str` | 抽象接口。负责把 token 拼回句子，必须由子类实现。 |
-| `BaseTokenizer.encode(sentence)` | `src/tokenizer.py` | `BaseTokenizer` | `sentence: str` | `list[int]` | 先分词，再把 token 转成 id；未知 token 映射为 `<unk>`。 |
-| `BaseTokenizer.decode(token_ids)` | `src/tokenizer.py` | `BaseTokenizer` | `token_ids: list[int]` | `str` | 先把 id 转回 token，再调用 `detokenize()` 还原句子。 |
-| `ChineseTokenizer.tokenize(sentence)` | `src/tokenizer.py` | `ChineseTokenizer` 类方法 | `sentence: str` | `list[str]` | 中文按字符切分。 |
-| `ChineseTokenizer.detokenize(tokens)` | `src/tokenizer.py` | `ChineseTokenizer` | `tokens: list[str]` | `str` | 中文字符列表直接拼接成句子。 |
+```python
+ChineseTokenizer(vocab_list)
+```
 
-## 5. 关键变量表
+而：
 
-### 5.1 `src/config.py` 关键变量
+```python
+EnglishTokenizer.from_vocab(MODELS_DIR / 'en_vocab.txt')
+```
 
-| 变量 | 类型 | 作用 |
-| --- | --- | --- |
-| `ROOT_DIR` | `Path` | 项目根目录，例如 `E:/ZephyrLLM/translation`。其他目录都基于它拼接。 |
-| `DATA_DIR` | `Path` | 数据目录，指向 `ROOT_DIR / 'data'`。用于读取原始语料和保存处理后数据。 |
-| `MODELS_DIR` | `Path` | 模型目录，指向 `ROOT_DIR / 'models'`。用于保存模型权重或检查点。 |
-| `LOGS_DIR` | `Path` | 日志目录，指向 `ROOT_DIR / 'logs'`。用于保存训练、评估或调试日志。 |
+等价于：
 
-### 5.2 `src/process.py` 关键变量
+```python
+EnglishTokenizer(vocab_list)
+```
 
-| 变量 | 类型 | 作用 |
-| --- | --- | --- |
-| `df` | `pandas.DataFrame` | 从 `cmn.txt` 读取出的完整英中平行语料，只保留 `en` 和 `zh` 两列。 |
-| `train_df` | `pandas.DataFrame` | 训练集，占全部数据约 80%。后续用于训练翻译模型。 |
-| `test_df` | `pandas.DataFrame` | 测试集，占全部数据约 20%。后续用于评估翻译模型效果。 |
+### 3.6 编码与解码
 
-### 5.3 `src/tokenizer.py` 类变量
+编码流程：
 
-| 变量 | 所属类 | 类型 | 作用 |
-| --- | --- | --- | --- |
-| `pad_token` | `BaseTokenizer` | `str` | 补齐符号。批量训练时把短句补到相同长度。 |
-| `unk_token` | `BaseTokenizer` | `str` | 未知符号。输入 token 不在词表中时使用。 |
-| `sos_token` | `BaseTokenizer` | `str` | 句子开始符号。常用于序列生成模型。 |
-| `eos_token` | `BaseTokenizer` | `str` | 句子结束符号。常用于告诉模型生成结束。 |
+```mermaid
+sequenceDiagram
+    participant U as 调用者
+    participant T as tokenizer
+    participant M as word2id
 
-### 5.4 `BaseTokenizer` 实例变量
+    U->>T: encode(sentence, add_sos_eos=True/False)
+    T->>T: tokenize(sentence)
+    T->>T: 可选添加 <sos>/<eos>
+    T->>M: 查询每个 token 的 id
+    M-->>T: id 列表
+    T-->>U: list[int]
+```
 
-| 变量 | 类型 | 作用 |
-| --- | --- | --- |
-| `self.vocab` | `list[str]` | 完整词表。列表下标就是 token id。 |
-| `self.word2id` | `dict[str, int]` | token 到 id 的映射，用于编码。 |
-| `self.id2word` | `dict[int, str]` | id 到 token 的映射，用于解码。 |
-| `self.pad_token_id` | `int` | `<pad>` 对应的 id。 |
-| `self.unk_token_id` | `int` | `<unk>` 对应的 id。 |
-| `self.sos_token_id` | `int` | `<sos>` 对应的 id。 |
-| `self.eos_token_id` | `int` | `<eos>` 对应的 id。 |
+中文例子：
 
-### 5.5 `src/tokenizer.py` 演示代码关键变量
+```python
+zh_tokenizer.encode('我爱北京', add_sos_eos=False)
+# [中文 token id...]
+```
 
-| 变量 | 类型 | 作用 |
-| --- | --- | --- |
-| `sentences` | `list[str]` | 示例中文句子，用于演示如何构建词表。 |
-| `zh_tokenizer` | `ChineseTokenizer` | 从 `vocab.txt` 加载出的中文分词器实例。 |
-| `ids` | `list[int]` | `'我爱上海'` 编码后的 token id 列表。由于“上”“海”不在示例词表中，会映射到 `<unk>`。 |
+英文例子：
 
-## 6. 数据处理流程图
+```python
+en_tokenizer.encode('I love Beijing.', add_sos_eos=True)
+# [<sos> id, I id, love id, Beijing id, . id, <eos> id]
+```
+
+`process.py` 当前就是这样使用的：
+
+- 中文 `zh`：`add_sos_eos=False`；
+- 英文 `en`：`add_sos_eos=True`。
+
+---
+
+## 4. 数据预处理模块：`src/process.py`
+
+`process.py` 的目标是把原始文本语料转换成训练能直接读取的整数 id 数据。
+
+### 4.1 输入与输出
+
+输入：
+
+```text
+data/raw/cmn.txt
+```
+
+输出：
+
+| 文件 | 内容 |
+| --- | --- |
+| `models/zh_vocab.txt` | 中文词表，每行一个 token。 |
+| `models/en_vocab.txt` | 英文词表，每行一个 token。 |
+| `data/processed/train.jsonl` | 训练集，每行一个样本，`zh`/`en` 都是整数 id 列表。 |
+| `data/processed/test.jsonl` | 测试集，每行一个样本，`zh`/`en` 都是整数 id 列表。 |
+
+### 4.2 处理流程
 
 ```mermaid
 flowchart TD
-    A[开始: 调用 process] --> B[读取 DATA_DIR/raw/cmn.txt]
-    B --> C[pd.read_csv]
-    C --> D[只取第 0 列英文和第 1 列中文]
-    D --> E[命名列: en / zh]
-    E --> F[dropna 删除缺失样本]
-    F --> G[train_test_split]
-    G --> H[train_df: 训练集 80%]
-    G --> I[test_df: 测试集 20%]
-    H --> J[当前暂存在内存中]
-    I --> J
+    A[data/raw/cmn.txt] --> B[pd.read_csv]
+    B --> C[保留 en/zh 两列]
+    C --> D[dropna]
+    D --> E[train_test_split]
+    E --> F[train_df]
+    E --> G[test_df]
+
+    F --> H[ChineseTokenizer.build_vocab]
+    F --> I[EnglishTokenizer.build_vocab]
+    H --> J[models/zh_vocab.txt]
+    I --> K[models/en_vocab.txt]
+
+    J --> L[ChineseTokenizer.from_vocab]
+    K --> M[EnglishTokenizer.from_vocab]
+
+    L --> N[zh encode<br/>add_sos_eos=False]
+    M --> O[en encode<br/>add_sos_eos=True]
+
+    F --> N
+    G --> N
+    F --> O
+    G --> O
+
+    N --> P[data/processed/train.jsonl/test.jsonl]
+    O --> P
 ```
 
-### 对应代码位置
+### 4.3 核心代码含义
+
+读取语料：
 
 ```python
 df = pd.read_csv(
@@ -183,158 +358,395 @@ df = pd.read_csv(
     header=None,
     usecols=[0, 1],
     names=['en', 'zh'],
+    encoding='utf-8'
 ).dropna()
+```
 
+划分训练集/测试集：
+
+```python
 train_df, test_df = train_test_split(df, test_size=0.2)
 ```
 
-## 7. 分词编码流程图
+只用训练集构建词表：
 
-```mermaid
-flowchart LR
-    A[原始句子: 我爱上海] --> B[ChineseTokenizer.tokenize]
-    B --> C[tokens: 我 / 爱 / 上 / 海]
-    C --> D[BaseTokenizer.encode]
-    D --> E[查询 word2id]
-    E --> F[ids: 例如 8 / 6 / 1 / 1]
-    F --> G[模型可处理的数字序列]
+```python
+ChineseTokenizer.build_vocab(train_df['zh'].tolist(), MODELS_DIR / 'zh_vocab.txt')
+EnglishTokenizer.build_vocab(train_df['en'].tolist(), MODELS_DIR / 'en_vocab.txt')
 ```
 
-这里的 `1` 通常代表 `<unk>`，表示该字符没有出现在词表中。
+原因：测试集只用于评估，不应该提前参与词表统计。
 
-## 8. 解码流程图
+编码数据：
 
-```mermaid
-flowchart LR
-    A[token id 列表] --> B[BaseTokenizer.decode]
-    B --> C[查询 id2word]
-    C --> D[token 列表]
-    D --> E[ChineseTokenizer.detokenize]
-    E --> F[还原后的中文字符串]
+```python
+train_df['zh'] = train_df['zh'].apply(lambda x: zh_tokenizer.encode(x, add_sos_eos=False))
+train_df['en'] = train_df['en'].apply(lambda x: en_tokenizer.encode(x, add_sos_eos=True))
 ```
 
-编码和解码是一组相反方向的操作：
+英文目标端加入 `<sos>/<eos>` 是为了后续在 `dataset.py` 里构造：
 
-| 方向 | 流程 |
-| --- | --- |
-| 编码 | 原始句子 -> token 列表 -> id 列表 |
-| 解码 | id 列表 -> token 列表 -> 原始句子 |
-
-## 9. 方法调用关系图
-
-### 9.1 构建词表时的方法关系
-
-```mermaid
-sequenceDiagram
-    participant User as 调用者
-    participant CT as ChineseTokenizer
-    participant BT as BaseTokenizer
-    participant File as vocab.txt
-
-    User->>CT: build_vocab(sentences, vocab_file)
-    loop 遍历每个 sentence
-        CT->>CT: tokenize(sentence)
-        CT-->>BT: 返回 tokens
-        BT->>BT: unique_tokens.update(tokens)
-    end
-    BT->>BT: 加入 <pad>/<unk>/<sos>/<eos>
-    BT->>File: write_text 写入词表
+```text
+decoder_input = en[:-1]
+label         = en[1:]
 ```
 
-说明：
+保存 JSON Lines：
 
-- 虽然调用的是 `ChineseTokenizer.build_vocab()`，但方法主体定义在 `BaseTokenizer` 中；
-- 因为 `build_vocab()` 是类方法，所以里面的 `cls.tokenize(sentence)` 会调用子类 `ChineseTokenizer.tokenize()`；
-- 这就是“基类提供流程，子类提供具体规则”的设计。
-
-### 9.2 加载词表时的方法关系
-
-```mermaid
-sequenceDiagram
-    participant User as 调用者
-    participant CT as ChineseTokenizer
-    participant File as vocab.txt
-    participant Obj as ChineseTokenizer 实例
-
-    User->>CT: from_vocab(vocab_file)
-    CT->>File: read_text 读取词表文本
-    CT->>CT: text.split('\n') 得到 vocab_list
-    CT->>Obj: cls(vocab_list)
-    Obj->>Obj: __init__ 初始化映射关系
-    Obj-->>User: 返回分词器实例
+```python
+train_df.to_json(DATA_DIR / 'processed' / 'train.jsonl', orient='records', lines=True)
+test_df.to_json(DATA_DIR / 'processed' / 'test.jsonl', orient='records', lines=True)
 ```
 
-### 9.3 编码时的方法关系
+当前单行数据结构类似：
 
-```mermaid
-sequenceDiagram
-    participant User as 调用者
-    participant Obj as zh_tokenizer
-    participant CT as ChineseTokenizer
-    participant Map as word2id
-
-    User->>Obj: encode('我爱上海')
-    Obj->>CT: tokenize('我爱上海')
-    CT-->>Obj: ['我', '爱', '上', '海']
-    loop 遍历每个 token
-        Obj->>Map: word2id.get(token, unk_token_id)
-        Map-->>Obj: token id
-    end
-    Obj-->>User: [8, 6, 1, 1]
+```json
+{"en": [2, 50, 120, 300, 9, 3], "zh": [102, 88, 45, 73]}
 ```
 
-### 9.4 解码时的方法关系
+---
 
-```mermaid
-sequenceDiagram
-    participant User as 调用者
-    participant Obj as zh_tokenizer
-    participant Map as id2word
-    participant CT as ChineseTokenizer
+## 5. 数据集模块：`src/dataset.py`
 
-    User->>Obj: decode(token_ids)
-    loop 遍历每个 token_id
-        Obj->>Map: id2word[token_id]
-        Map-->>Obj: token
-    end
-    Obj->>CT: detokenize(tokens)
-    CT-->>Obj: 拼接后的字符串
-    Obj-->>User: 返回句子
+`dataset.py` 负责把 `train.jsonl` / `test.jsonl` 中的整数 id 数据转换成 PyTorch 训练所需张量。
+
+### 5.1 `TranslationDataset`
+
+```python
+self.data = pd.read_json(data_file, orient='records', lines=True).to_dict(orient='records')
 ```
 
-## 10. 运行入口关系图
+读取后，`self.data` 是一个列表：
+
+```python
+[
+    {'en': [2, 50, 120, 300, 9, 3], 'zh': [102, 88, 45, 73]},
+    ...
+]
+```
+
+### 5.2 单条样本拆分
+
+`__getitem__()` 返回三项：
+
+```python
+encoder_input = torch.tensor(line['zh'], dtype=torch.long)
+decoder_input = torch.tensor(line['en'][:-1], dtype=torch.long)
+label = torch.tensor(line['en'][1:], dtype=torch.long)
+```
+
+| 返回值 | 来源 | 作用 |
+| --- | --- | --- |
+| `encoder_input` | `line['zh']` | 中文源端输入，送入 Transformer encoder。 |
+| `decoder_input` | `line['en'][:-1]` | 英文目标端去掉最后一个 token，送入 Transformer decoder。 |
+| `label` | `line['en'][1:]` | 英文目标端去掉第一个 token，作为监督标签。 |
+
+如果英文完整序列是：
+
+```text
+<sos> I love you <eos>
+```
+
+那么：
+
+```text
+decoder_input: <sos> I love you
+label:          I love you <eos>
+```
+
+### 5.3 batch padding
+
+`collate_fn()` 把不同长度的样本补齐成同一个张量：
+
+```python
+encoder_inputs_tensor = pad_sequence(encoder_inputs, batch_first=True, padding_value=0)
+decoder_inputs_tensor = pad_sequence(decoder_inputs, batch_first=True, padding_value=0)
+labels_tensor = pad_sequence(labels, batch_first=True, padding_value=0)
+```
+
+输出形状：
+
+| 张量 | 形状 | 说明 |
+| --- | --- | --- |
+| `encoder_inputs_tensor` | `[batch_size, src_len]` | padding 后的中文源端 batch。 |
+| `decoder_inputs_tensor` | `[batch_size, tgt_len]` | padding 后的英文 decoder 输入 batch。 |
+| `labels_tensor` | `[batch_size, tgt_len]` | padding 后的英文监督标签 batch。 |
+
+当前 label 的 padding 值是 `0`，也就是 `<pad>` 的 id。训练时 `CrossEntropyLoss(ignore_index=en_tokenizer.pad_token_id)` 会忽略这些 padding 位置。
+
+---
+
+## 6. 模型模块：`src/model.py`
+
+模型由两部分组成：
+
+1. `PositionEncoding`：正弦/余弦位置编码；
+2. `TranslationModel`：基于 `torch.nn.Transformer` 的 encoder-decoder 模型。
+
+### 6.1 `PositionEncoding`
+
+Transformer 自注意力本身不包含 token 顺序信息，所以需要给 embedding 加上位置编码。
+
+```python
+pe[pos, _2i] = math.sin(pos / (10000 ** (_2i / DIM_MODEL)))
+pe[pos, _2i + 1] = math.cos(pos / (10000 ** (_2i / DIM_MODEL)))
+```
+
+`pe` 通过 `register_buffer()` 注册：
+
+```python
+self.register_buffer('pe', pe)
+```
+
+含义：
+
+- 它会随着模型一起保存；
+- 它会随着模型一起移动到 CPU/GPU；
+- 但它不是可训练参数，不会被 optimizer 更新。
+
+位置编码输入输出：
+
+```text
+输入 embed: [batch_size, seq_len, DIM_MODEL]
+输出:       [batch_size, seq_len, DIM_MODEL]
+```
+
+### 6.2 `TranslationModel` 结构
 
 ```mermaid
 flowchart TD
-    A[python main.py] --> B[执行 print_hi]
-    C[python -m src.process] --> D[执行 process]
-    E[python -m src.tokenizer] --> F[构建 vocab.txt]
-    F --> G[加载 ChineseTokenizer]
-    G --> H[编码 我爱上海]
-    H --> I[打印 id 列表]
+    A[src<br/>中文 token id] --> B[zh_embedding]
+    B --> C[position_encoding]
+    C --> D[Transformer encoder]
+    D --> E[memory]
+
+    F[tgt<br/>英文 decoder input id] --> G[en_embedding]
+    G --> H[position_encoding]
+    H --> I[Transformer decoder]
+    E --> I
+    I --> J[linear]
+    J --> K[logits<br/>英文词表分布]
 ```
 
-三个入口当前职责不同：
+初始化参数：
 
-| 命令 | 作用 |
+```python
+def __init__(self, zh_vocab_size, zh_pad_index, en_vocab_size, en_pad_index):
+```
+
+| 参数 | 作用 |
 | --- | --- |
-| `python main.py` | 运行项目入口示例。 |
-| `python -m src.process` | 读取并划分英中语料。 |
-| `python -m src.tokenizer` | 演示中文词表构建、加载和编码。 |
+| `zh_vocab_size` | 中文 embedding 的词表大小。 |
+| `zh_pad_index` | 中文 `<pad>` id，传给中文 embedding 的 `padding_idx`。 |
+| `en_vocab_size` | 英文 embedding 的词表大小，也是最终输出层维度。 |
+| `en_pad_index` | 英文 `<pad>` id，传给英文 embedding 的 `padding_idx`。 |
 
-## 11. `.gitignore` 的作用说明
+### 6.3 前向传播
 
-`.gitignore` 的核心目标是：**让 GitHub 只展示代码和必要文档，不展示本地环境、数据、模型产物或助手工具痕迹。**
+`forward()`：
 
-当前主要忽略内容包括：
+```python
+memory = self.encode(src, src_key_padding_mask)
+output = self.decode(memory, tgt, tgt_mask, src_key_padding_mask)
+return output
+```
 
-| 类别 | 示例 | 原因 |
+输入输出约定：
+
+| 名称 | 形状 | 说明 |
 | --- | --- | --- |
-| 本地隐藏文件 | `.*`，但保留 `.gitignore` | 避免上传本地工具、配置或助手记录。 |
-| IDE 配置 | `.idea/`、`.vscode/` | 这些是个人开发环境配置，不属于项目代码。 |
-| Python 缓存 | `__pycache__/`、`*.pyc` | 自动生成文件，不需要提交。 |
-| 虚拟环境 | `.venv/`、`venv/` | 体积大，而且不同机器环境不同。 |
-| 数据文件 | `data/raw/`、`data/processed/` | 数据集通常较大，也可能有版权/隐私问题。 |
-| 模型产物 | `models/`、`*.pt`、`*.ckpt` | 模型权重通常很大，不适合直接放 GitHub。 |
-| 日志产物 | `logs/`、`runs/` | 运行过程产生的临时记录，不属于源码。 |
-| 生成词表 | `vocab.txt`、`src/vocab.txt` | 可由代码重新生成，属于派生产物。 |
+| `src` | `[batch_size, src_len]` | 中文源端 token id。 |
+| `src_key_padding_mask` | `[batch_size, src_len]` | 中文 padding mask，True 表示 padding。 |
+| `tgt` | `[batch_size, tgt_len]` | 英文 decoder input token id。 |
+| `tgt_mask` | `[tgt_len, tgt_len]` | decoder 因果 mask，防止看到未来 token。 |
+| `output` | `[batch_size, tgt_len, en_vocab_size]` | 每个位置对英文词表的 logits。 |
+
+---
+
+## 7. 训练入口：`src/train.py`
+
+`train.py` 当前完成训练前的对象初始化，还没有写完整 epoch/batch 训练循环。
+
+### 7.1 当前流程
+
+```mermaid
+flowchart TD
+    A[选择 device<br/>cuda/cpu] --> B[加载 zh/en tokenizer]
+    B --> C[读取 vocab_size 和 pad_token_id]
+    C --> D[创建 TranslationModel]
+    D --> E[model.to(device)]
+    E --> F[get_dataloader]
+    F --> G[CrossEntropyLoss]
+    G --> H[Adam optimizer]
+```
+
+核心代码：
+
+```python
+zh_tokenizer = ChineseTokenizer.from_vocab(MODELS_DIR / 'zh_vocab.txt')
+en_tokenizer = EnglishTokenizer.from_vocab(MODELS_DIR / 'en_vocab.txt')
+
+model = TranslationModel(
+    zh_vocab_size=zh_tokenizer.vocab_size,
+    zh_pad_index=zh_tokenizer.pad_token_id,
+    en_vocab_size=en_tokenizer.vocab_size,
+    en_pad_index=en_tokenizer.pad_token_id
+).to(device)
+
+dataloader = get_dataloader()
+loss_fn = CrossEntropyLoss(ignore_index=en_tokenizer.pad_token_id)
+optimizer = Adam(model.parameters(), lr=LEARNING_RATE)
+```
+
+### 7.2 为什么使用 `vocab_size`
+
+`nn.Embedding` 需要知道词表大小：
+
+```python
+nn.Embedding(num_embeddings=zh_vocab_size, embedding_dim=DIM_MODEL)
+```
+
+所以 tokenizer 里保存了：
+
+```python
+self.vocab_size = len(self.vocab)
+```
+
+训练时可以直接使用：
+
+```python
+zh_tokenizer.vocab_size
+en_tokenizer.vocab_size
+```
+
+### 7.3 为什么 loss 要忽略 `<pad>`
+
+batch 中不同句子长度不同，短句会被 padding 到同一长度。padding 位置不是真实预测目标，所以损失函数要忽略：
+
+```python
+loss_fn = CrossEntropyLoss(ignore_index=en_tokenizer.pad_token_id)
+```
+
+由于 `<pad>` 固定是词表第 0 个 token，所以当前一般等价于：
+
+```python
+ignore_index = 0
+```
+
+---
+
+## 8. 当前完整数据流
+
+```mermaid
+flowchart TD
+    A[data/raw/cmn.txt<br/>原始文本] --> B[src/process.py]
+    B --> C[train_test_split]
+    C --> D[训练集构建词表]
+    D --> E[models/zh_vocab.txt]
+    D --> F[models/en_vocab.txt]
+
+    E --> G[ChineseTokenizer.from_vocab]
+    F --> H[EnglishTokenizer.from_vocab]
+    G --> I[中文 encode<br/>不加 sos/eos]
+    H --> J[英文 encode<br/>加 sos/eos]
+    I --> K[data/processed/train.jsonl]
+    J --> K
+
+    K --> L[src/dataset.py]
+    L --> M[encoder_input = zh]
+    L --> N[decoder_input = en[:-1]]
+    L --> O[label = en[1:]]
+
+    M --> P[src/model.py<br/>Transformer encoder]
+    N --> Q[src/model.py<br/>Transformer decoder]
+    P --> Q
+    Q --> R[linear]
+    R --> S[logits]
+    S --> T[CrossEntropyLoss]
+```
+
+---
+
+## 9. 方法表
+
+| 方法/函数 | 所属文件/类 | 作用 |
+| --- | --- | --- |
+| `process()` | `src/process.py` | 读取原始语料，划分数据集，构建词表，保存 id JSONL。 |
+| `BaseTokenizer.__init__()` | `src/tokenizer.py` | 初始化词表、词表大小、token/id 双向映射和特殊 token id。 |
+| `BaseTokenizer.__len__()` | `src/tokenizer.py` | 返回词表大小，支持 `len(tokenizer)`。 |
+| `BaseTokenizer.build_vocab()` | `src/tokenizer.py` | 统计唯一 token，加入特殊 token，写入词表文件。 |
+| `BaseTokenizer.from_vocab()` | `src/tokenizer.py` | 从词表文件加载对应 tokenizer 实例。 |
+| `BaseTokenizer.encode()` | `src/tokenizer.py` | 原始句子 -> token -> token id。 |
+| `BaseTokenizer.decode()` | `src/tokenizer.py` | token id -> token -> 原始字符串。 |
+| `ChineseTokenizer.tokenize()` | `src/tokenizer.py` | 中文按字符切分。 |
+| `EnglishTokenizer.tokenize()` | `src/tokenizer.py` | 英文按 Treebank 规则切分。 |
+| `TranslationDataset.__getitem__()` | `src/dataset.py` | 返回 `encoder_input`、`decoder_input`、`label`。 |
+| `collate_fn()` | `src/dataset.py` | 对 batch 内变长序列做 padding。 |
+| `get_dataloader()` | `src/dataset.py` | 创建训练集或测试集 DataLoader。 |
+| `PositionEncoding.forward()` | `src/model.py` | 给 embedding 加位置编码。 |
+| `TranslationModel.forward()` | `src/model.py` | 完整 encoder-decoder 前向传播。 |
+| `TranslationModel.encode()` | `src/model.py` | 编码中文源端序列。 |
+| `TranslationModel.decode()` | `src/model.py` | 解码英文目标端序列。 |
+| `train()` | `src/train.py` | 初始化 device、tokenizer、model、dataloader、loss、optimizer。 |
+
+---
+
+## 10. 关键变量表
+
+### 10.1 词表与 tokenizer
+
+| 变量 | 位置 | 作用 |
+| --- | --- | --- |
+| `pad_token` | `BaseTokenizer` | padding token，当前 id 通常为 0。 |
+| `unk_token` | `BaseTokenizer` | 未登录 token。 |
+| `sos_token` | `BaseTokenizer` | 目标序列开始 token。 |
+| `eos_token` | `BaseTokenizer` | 目标序列结束 token。 |
+| `vocab` | `BaseTokenizer` | token 列表。 |
+| `vocab_size` | `BaseTokenizer` | 词表大小。 |
+| `word2id` | `BaseTokenizer` | token 到 id 的映射。 |
+| `id2word` | `BaseTokenizer` | id 到 token 的映射。 |
+
+### 10.2 数据集张量
+
+| 变量 | 位置 | 形状 | 作用 |
+| --- | --- | --- | --- |
+| `encoder_input` | `TranslationDataset.__getitem__` | `[src_len]` | 单条中文源端输入。 |
+| `decoder_input` | `TranslationDataset.__getitem__` | `[tgt_len]` | 单条英文 decoder 输入。 |
+| `label` | `TranslationDataset.__getitem__` | `[tgt_len]` | 单条英文监督标签。 |
+| `encoder_inputs_tensor` | `collate_fn` | `[batch_size, src_len]` | batch 中文源端输入。 |
+| `decoder_inputs_tensor` | `collate_fn` | `[batch_size, tgt_len]` | batch 英文 decoder 输入。 |
+| `labels_tensor` | `collate_fn` | `[batch_size, tgt_len]` | batch 英文监督标签。 |
+
+### 10.3 模型张量
+
+| 变量 | 位置 | 形状 | 作用 |
+| --- | --- | --- | --- |
+| `src_embed` | `TranslationModel.encode()` | `[batch_size, src_len, DIM_MODEL]` | 中文 embedding + 位置编码。 |
+| `memory` | `TranslationModel.encode()` | `[batch_size, src_len, DIM_MODEL]` | encoder 输出。 |
+| `tgt_embed` | `TranslationModel.decode()` | `[batch_size, tgt_len, DIM_MODEL]` | 英文 decoder 输入 embedding + 位置编码。 |
+| `output` | `TranslationModel.decode()` | `[batch_size, tgt_len, en_vocab_size]` | 英文词表 logits。 |
+
+---
+
+## 11. 当前还需要继续补充的训练逻辑
+
+`train.py` 当前只完成了训练对象初始化，还没有真正执行训练。后续完整训练循环通常需要补：
+
+1. 遍历 epoch；
+2. 遍历 dataloader；
+3. 把 `encoder_inputs`、`decoder_inputs`、`labels` 移动到 `device`；
+4. 构造：
+   - `src_key_padding_mask = encoder_inputs == zh_tokenizer.pad_token_id`；
+   - `tgt_mask = nn.Transformer.generate_square_subsequent_mask(tgt_len)`；
+5. 调用模型：
+   ```python
+   logits = model(encoder_inputs, src_key_padding_mask, decoder_inputs, tgt_mask)
+   ```
+6. 调整 logits/labels 形状后计算 loss；
+7. `loss.backward()`；
+8. `optimizer.step()`；
+9. 保存模型。
+
+一句话概括：
+
+> 当前代码已经打通了“原始语料 -> 词表 -> id 数据 -> DataLoader -> 模型初始化”的主链路；下一步主要是补全 `train.py` 中的真实训练循环。

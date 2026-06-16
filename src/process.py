@@ -1,41 +1,63 @@
 """数据预处理脚本。
 
-当前脚本负责读取 Tatoeba 英中平行语料 `cmn.txt`，抽取英文和中文两列，
-并按照固定比例划分训练集与测试集。后续可以在这里继续补充清洗、分词、保存文件等步骤。
+从 Tatoeba 英中平行语料 `data/raw/cmn.txt` 读取英文和中文两列，划分训练集/测试集，
+基于训练集构建中英文词表，然后把原始句子编码成整数 token id 序列并保存为 JSON Lines。
+
+输出文件：
+- `models/zh_vocab.txt`：中文词表；
+- `models/en_vocab.txt`：英文词表；
+- `data/processed/train.jsonl`：训练样本，字段 `zh`/`en` 都是整数 id 列表；
+- `data/processed/test.jsonl`：测试样本，字段 `zh`/`en` 都是整数 id 列表。
 """
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
-from src.config import DATA_DIR
+from src.config import DATA_DIR, MODELS_DIR
+from src.tokenizer import ChineseTokenizer, EnglishTokenizer
 
 
-def process() -> None:
-    """读取原始英中平行语料，并划分训练集和测试集。"""
-
-    # cmn.txt 的每一行使用制表符 `\t` 分隔，常见格式是：
-    # 英文句子 \t 中文句子 \t 版权/来源信息
-    # 当前翻译任务只需要前两列，所以 usecols=[0, 1] 会丢弃第三列来源信息。
+def process():
+    """读取原始语料，构建词表，并保存模型训练可直接读取的 id 数据。"""
+    # 读取文件。
+    # cmn.txt 常见格式为：英文句子 \t 中文句子 \t 来源信息。
+    # 当前任务只需要前两列，所以 usecols=[0, 1] 会忽略来源信息列。
     df = pd.read_csv(
         DATA_DIR / 'raw' / 'cmn.txt',
         sep='\t',
         header=None,
         usecols=[0, 1],
         names=['en', 'zh'],
-    ).dropna()  # 删除英文或中文为空的样本，避免后续训练时出现缺失值。
+        encoding='utf-8'
+    ).dropna()
 
-    # 将完整数据集划分为训练集和测试集：
-    # - train_df：80% 数据，后续用于训练模型；
-    # - test_df：20% 数据，后续用于评估模型效果。
-    # 当前版本只是完成内存中的划分，还没有把结果保存到 data/processed/。
+    # 划分数据集。
+    # 训练集用于构建词表和训练模型；测试集只用于评估，避免测试集 token 提前泄漏进词表。
     train_df, test_df = train_test_split(df, test_size=0.2)
 
-    # 这里临时返回 None。保留变量名是为了明确后续扩展位置，例如：
-    # train_df.to_csv(DATA_DIR / 'processed' / 'train.csv', index=False)
-    # test_df.to_csv(DATA_DIR / 'processed' / 'test.csv', index=False)
-    _ = train_df, test_df
+    # 基于训练集构建词表。
+    # 文件名需要和 train.py 中 from_vocab() 读取的路径保持一致。
+    ChineseTokenizer.build_vocab(train_df['zh'].tolist(), MODELS_DIR / 'zh_vocab.txt')
+    EnglishTokenizer.build_vocab(train_df['en'].tolist(), MODELS_DIR / 'en_vocab.txt')
+
+    # 从落盘词表重新创建 tokenizer，确保后续编码使用的就是保存到文件中的词表 id。
+    zh_tokenizer = ChineseTokenizer.from_vocab(MODELS_DIR / 'zh_vocab.txt')
+    en_tokenizer = EnglishTokenizer.from_vocab(MODELS_DIR / 'en_vocab.txt')
+
+    # 处理数据集。
+    # 中文是编码器输入，当前不加 <sos>/<eos>；英文是解码器目标端，需要加边界符号，
+    # 这样 dataset.py 里 en[:-1] 可以作为 decoder_input，en[1:] 可以作为 label。
+    train_df['zh'] = train_df['zh'].apply(lambda x: zh_tokenizer.encode(x, add_sos_eos=False))
+    train_df['en'] = train_df['en'].apply(lambda x: en_tokenizer.encode(x, add_sos_eos=True))
+
+    test_df['zh'] = test_df['zh'].apply(lambda x: zh_tokenizer.encode(x, add_sos_eos=False))
+    test_df['en'] = test_df['en'].apply(lambda x: en_tokenizer.encode(x, add_sos_eos=True))
+
+    # 保存处理结果。
+    # orient='records' + lines=True 表示 JSON Lines：每行一个样本，便于逐行读取和追加处理。
+    train_df.to_json(DATA_DIR / 'processed' / 'train.jsonl', orient='records', lines=True)
+    test_df.to_json(DATA_DIR / 'processed' / 'test.jsonl', orient='records', lines=True)
 
 
 if __name__ == '__main__':
-    # 直接运行 `python -m src.process` 时执行一次数据预处理流程。
     process()
