@@ -1,18 +1,18 @@
 # 代码逻辑说明
 
-本文档说明当前项目的**核心代码关系**：路径配置、数据预处理、分词器、数据集、Transformer 模型和训练入口。
+本文档说明当前项目的**核心代码关系**：路径配置、数据预处理、分词器、数据集、Transformer 模型、训练、推理和评估。
 
 当前项目目标是构建一个入门版中译英 Transformer 训练链路：
 
 ```text
-原始英中平行语料 -> 构建词表 -> 编码成 token id -> DataLoader -> Transformer 训练 -> TensorBoard 日志/最佳模型保存
+原始英中平行语料 -> 构建词表 -> 编码成 token id -> DataLoader -> Transformer 训练 -> 保存最佳模型 -> 贪心解码推理 -> BLEU 评估
 ```
 
 ---
 
 ## 1. 当前核心逻辑总览
 
-这张图不按“哪个文件调用哪个文件”来画，而是按**一条翻译样本在训练中如何变化**来理解：
+这张图不按“哪个文件调用哪个文件”来画，而是按**一条翻译样本在训练、推理、评估中如何变化**来理解：
 
 ```mermaid
 flowchart TD
@@ -47,6 +47,10 @@ flowchart TD
     J --> K["logits<br/>每个位置预测英文词表分布"]
     K --> L["和 label 计算 loss"]
     L --> M["反向传播更新参数"]
+    M --> N["保存 best_model.pt"]
+
+    N --> P["predict.py<br/>从 SOS 开始逐步生成英文 token"]
+    P --> Q["evaluate.py<br/>预测结果与参考答案计算 BLEU"]
 ```
 
 核心理解：
@@ -55,16 +59,21 @@ flowchart TD
 - 英文句子是**目标端监督信号**，先加 `<sos>/<eos>`，再拆成 `decoder_input` 和 `label`；
 - `decoder_input` 告诉模型“目前已经看到了什么英文前缀”；
 - `label` 告诉模型“下一步应该预测什么 token”；
-- 模型输出的 logits 会和 `label` 对齐计算损失。
+- 训练阶段模型输出的 logits 会和 `label` 对齐计算损失；
+- 推理阶段没有真实英文目标句，模型从 `<sos>` 开始，每一步选择概率最高的英文 token，直到生成 `<eos>` 或达到 `MAX_STEPS`；
+- 评估阶段对测试集逐 batch 推理，并用 BLEU 比较预测 token 序列与参考 token 序列。
 
 | 模块 | 核心作用 | 关键输出/对象 |
 | --- | --- | --- |
-| `src/config.py` | 集中管理路径、训练参数、模型参数 | `DATA_DIR`、`MODELS_DIR`、`LOGS_DIR`、`BATCH_SIZE`、`NUM_EPOCHS`、`DIM_MODEL` 等 |
+| `src/config.py` | 集中管理路径、训练参数、模型参数和生成参数 | `DATA_DIR`、`MODELS_DIR`、`LOGS_DIR`、`BATCH_SIZE`、`NUM_EPOCHS`、`DIM_MODEL`、`MAX_STEPS` 等 |
 | `src/tokenizer.py` | 构建词表，完成文本、token、id 之间的转换 | `ChineseTokenizer`、`EnglishTokenizer`、`vocab_size` |
 | `src/process.py` | 读取原始语料，划分数据集，构建词表，保存 id 数据 | `zh_vocab.txt`、`en_vocab.txt`、`train.jsonl`、`test.jsonl` |
 | `src/dataset.py` | 读取 id 数据，构造 encoder/decoder 输入和 label | `encoder_inputs`、`decoder_inputs`、`labels` |
 | `src/model.py` | 定义 Transformer 中译英模型 | `TranslationModel` |
-| `src/train.py` | 加载词表、创建模型、执行训练循环、写入 TensorBoard、保存最佳模型 | `avg_loss`、`logs/<timestamp>/`、`best_model.pt` |
+| `src/train.py` | 加载词表、创建模型、执行完整训练循环、写入 TensorBoard、保存最佳模型 | `avg_loss`、`logs/<timestamp>/`、`best_model.pt` |
+| `test/test-tensorboard.py` | 单独验证 TensorBoard 标量日志写入和可视化环境 | `runs/tensorboard/`、`aaa/loss`、`aaa/accuracy` |
+| `src/predict.py` | 加载训练好的模型，使用贪心解码生成英文翻译 | `predict_batch()`、`predict()` |
+| `src/evaluate.py` | 在测试集上调用推理逻辑，计算 BLEU 分数 | `evaluate()`、`corpus_bleu` |
 
 ---
 
@@ -76,7 +85,7 @@ flowchart TD
 
 | 变量 | 当前值/来源 | 作用 |
 | --- | --- | --- |
-| `ROOT_DIR` | `Path(__file__).resolve().parents[1]` | 项目根目录。 |
+| `ROOT_DIR` | `Path(__file__).parents[1]` | 项目根目录。 |
 | `DATA_DIR` | `ROOT_DIR / 'data'` | 数据目录，包含 `raw/` 和 `processed/`。 |
 | `MODELS_DIR` | `ROOT_DIR / 'models'` | 保存词表文件和训练过程中产生的最佳模型权重。 |
 | `LOGS_DIR` | `ROOT_DIR / 'logs'` | TensorBoard 训练日志目录，每次训练会创建一个按时间命名的子目录。 |
@@ -87,6 +96,7 @@ flowchart TD
 | --- | --- | --- |
 | `BATCH_SIZE` | `64` | `DataLoader` 每个 batch 的样本数。 |
 | `LEARNING_RATE` | `1e-3` | Adam 优化器学习率。 |
+| `NUM_EPOCHS` | `30` | 完整遍历训练集的轮数。 |
 
 ### 2.3 模型参数
 
@@ -97,6 +107,12 @@ flowchart TD
 | `NUM_ENCODER_LAYERS` | `2` | Transformer encoder 层数。 |
 | `NUM_DECODER_LAYERS` | `2` | Transformer decoder 层数。 |
 | `DIM_FEEDFORWARD` | `4 * DIM_MODEL` | Transformer 前馈网络隐藏层维度。 |
+
+### 2.4 生成参数
+
+| 变量 | 当前值 | 作用 |
+| --- | --- | --- |
+| `MAX_STEPS` | `100` | 推理时最多生成多少个英文 token，避免模型一直不输出 `<eos>` 导致死循环。 |
 
 ---
 
@@ -173,13 +189,6 @@ len(zh_tokenizer)
 zh_tokenizer.vocab_size
 ```
 
-这可以解决训练阶段常见的词表大小读取问题，例如创建模型时需要：
-
-```python
-zh_vocab_size = zh_tokenizer.vocab_size
-en_vocab_size = en_tokenizer.vocab_size
-```
-
 ### 3.4 词表构建：`build_vocab()`
 
 ```mermaid
@@ -213,43 +222,7 @@ sequenceDiagram
    - `<eos>` 通常是 `3`。
 2. 普通 token 排序后写入，避免 `set` 随机顺序导致每次运行词表 id 大幅变化。
 
-### 3.5 从词表加载：`from_vocab()`
-
-```python
-text = vocab_file.read_text(encoding='utf-8')
-vocab_list = text.splitlines()
-return cls(vocab_list)
-```
-
-`return cls(vocab_list)` 的意思是：
-
-> 谁调用 `from_vocab()`，就创建谁的实例。
-
-例如：
-
-```python
-ChineseTokenizer.from_vocab(MODELS_DIR / 'zh_vocab.txt')
-```
-
-等价于：
-
-```python
-ChineseTokenizer(vocab_list)
-```
-
-而：
-
-```python
-EnglishTokenizer.from_vocab(MODELS_DIR / 'en_vocab.txt')
-```
-
-等价于：
-
-```python
-EnglishTokenizer(vocab_list)
-```
-
-### 3.6 编码与解码
+### 3.5 编码与解码
 
 编码流程：
 
@@ -338,12 +311,12 @@ flowchart TD
         E8 --> E9["en ids<br/>完整目标序列"]
     end
 
-    subgraph T["拆分目标序列"]
+    subgraph T["训练时拆分目标序列"]
         E9 --> T1["decoder_input<br/>英文序列去掉最后一个 token"]
         E9 --> T2["label<br/>英文序列去掉第一个 token"]
     end
 
-    E4 --> O["保存一条训练样本<br/>包含 zh ids 和 en ids"]
+    E4 --> O["保存一条样本<br/>包含 zh ids 和 en ids"]
     E9 --> O
 ```
 
@@ -395,19 +368,6 @@ train_df['en'] = train_df['en'].apply(lambda x: en_tokenizer.encode(x, add_sos_e
 ```text
 decoder_input = en[:-1]
 label         = en[1:]
-```
-
-保存 JSON Lines：
-
-```python
-train_df.to_json(DATA_DIR / 'processed' / 'train.jsonl', orient='records', lines=True)
-test_df.to_json(DATA_DIR / 'processed' / 'test.jsonl', orient='records', lines=True)
-```
-
-当前单行数据结构类似：
-
-```json
-{"en": [2, 50, 120, 300, 9, 3], "zh": [102, 88, 45, 73]}
 ```
 
 ---
@@ -543,27 +503,6 @@ flowchart TD
 
 > 给定中文整句 + 已经生成的英文前缀，预测英文的下一个 token。
 
-例如目标句子是：
-
-```text
-<sos> I love you <eos>
-```
-
-训练时某些位置的关系是：
-
-| decoder 已看到 | label 要预测 |
-| --- | --- |
-| `<sos>` | `I` |
-| `<sos> I` | `love` |
-| `<sos> I love` | `you` |
-| `<sos> I love you` | `<eos>` |
-
-所以 decoder 不是一次“直接背答案”，而是在每个位置学习：
-
-```text
-中文语义 + 英文前缀 -> 下一个英文 token
-```
-
 初始化参数：
 
 ```python
@@ -601,7 +540,10 @@ return output
 
 ## 7. 训练入口：`src/train.py`
 
-`train.py` 当前完成训练前的对象初始化，还没有写完整 epoch/batch 训练循环。
+`train.py` 当前已经包含完整训练循环，核心函数是：
+
+- `train_one_epoch()`：训练一个 epoch；
+- `train()`：初始化所有训练对象，并执行 `NUM_EPOCHS` 轮训练。
 
 ### 7.1 当前流程
 
@@ -610,13 +552,17 @@ flowchart TD
     A["选择 device<br/>cuda 或 cpu"] --> B["加载 zh 和 en tokenizer"]
     B --> C["读取 vocab_size 和 pad_token_id"]
     C --> D["创建 TranslationModel"]
-    D --> E["移动模型到 device"]
-    E --> F["创建 DataLoader"]
-    F --> G["创建 CrossEntropyLoss"]
-    G --> H["创建 Adam optimizer"]
+    D --> E["创建 DataLoader"]
+    E --> F["创建 CrossEntropyLoss<br/>忽略英文 PAD"]
+    F --> G["创建 Adam optimizer"]
+    G --> H["创建 TensorBoard SummaryWriter"]
+    H --> I["循环 NUM_EPOCHS"]
+    I --> J["train_one_epoch"]
+    J --> K["写入 loss 到 TensorBoard"]
+    K --> L["如果 avg_loss 更低<br/>保存 best_model.pt"]
 ```
 
-核心代码：
+核心初始化代码：
 
 ```python
 zh_tokenizer = ChineseTokenizer.from_vocab(MODELS_DIR / 'zh_vocab.txt')
@@ -627,32 +573,54 @@ model = TranslationModel(
     zh_pad_index=zh_tokenizer.pad_token_id,
     en_vocab_size=en_tokenizer.vocab_size,
     en_pad_index=en_tokenizer.pad_token_id
-).to(device)
+)
 
-dataloader = get_dataloader()
+dataloader = get_dataloader(train=True)
 loss_fn = CrossEntropyLoss(ignore_index=en_tokenizer.pad_token_id)
 optimizer = Adam(model.parameters(), lr=LEARNING_RATE)
+writer = SummaryWriter(log_dir=LOGS_DIR / time.strftime("%Y-%m-%d_%H-%M-%S"))
 ```
 
-### 7.2 为什么使用 `vocab_size`
+### 7.2 一个 batch 的训练逻辑
 
-`nn.Embedding` 需要知道词表大小：
+`train_one_epoch()` 中每个 batch 的逻辑如下：
 
-```python
-nn.Embedding(num_embeddings=zh_vocab_size, embedding_dim=DIM_MODEL)
+```mermaid
+flowchart TD
+    A["encoder_inputs / decoder_inputs / labels"] --> B["移动到 device"]
+    B --> C["src_key_padding_mask<br/>encoder_inputs == zh pad id"]
+    B --> D["tgt_mask<br/>generate_square_subsequent_mask"]
+    C --> E["model forward"]
+    D --> E
+    E --> F["outputs<br/>batch x tgt_len x en_vocab_size"]
+    F --> G["reshape logits 和 labels"]
+    G --> H["CrossEntropyLoss"]
+    H --> I["loss.backward"]
+    I --> J["optimizer.step"]
+    J --> K["optimizer.zero_grad"]
+    K --> L["累计 total_loss"]
 ```
 
-所以 tokenizer 里保存了：
+关键代码：
 
 ```python
-self.vocab_size = len(self.vocab)
-```
+src_key_padding_mask = (encoder_inputs == zh_tokenizer.pad_token_id)
+tgt_mask = model.transformer.generate_square_subsequent_mask(
+    sz=decoder_inputs.shape[1],
+    device=device
+)
 
-训练时可以直接使用：
+outputs = model(
+    src=encoder_inputs,
+    src_key_padding_mask=src_key_padding_mask,
+    tgt=decoder_inputs,
+    tgt_mask=tgt_mask
+)
 
-```python
-zh_tokenizer.vocab_size
-en_tokenizer.vocab_size
+loss = loss_fn(outputs.reshape(-1, outputs.shape[-1]), labels.reshape(-1))
+loss.backward()
+optimizer.step()
+optimizer.zero_grad()
 ```
 
 ### 7.3 为什么 loss 要忽略 `<pad>`
@@ -669,13 +637,241 @@ loss_fn = CrossEntropyLoss(ignore_index=en_tokenizer.pad_token_id)
 ignore_index = 0
 ```
 
+### 7.4 模型保存与日志
+
+训练过程中会维护：
+
+```python
+best_loss = float('inf')
+```
+
+每个 epoch 结束后：
+
+1. 把 `avg_loss` 写入 TensorBoard：`writer.add_scalar('loss', avg_loss, epoch)`；
+2. 如果当前 loss 小于历史最佳 loss，则保存模型参数到 `models/best_model.pt`。
+
+日志目录类似：
+
+```text
+logs/2026-06-17_11-40-31/
+```
+
+查看 TensorBoard 的常用命令：
+
+```bash
+tensorboard --logdir logs
+```
+
+注意：`logs/` 是正式训练使用的 TensorBoard 日志目录；`test/test-tensorboard.py` 使用的是 `runs/tensorboard/`，只用于单独测试 TensorBoard 环境。
+
 ---
 
-## 8. 当前完整数据流
+## 8. TensorBoard 测试脚本：`test/test-tensorboard.py`
+
+`test/test-tensorboard.py` 不参与模型训练，它的作用是**单独验证 TensorBoard 日志写入和可视化环境是否正常**。
+
+正式训练日志由 `src/train.py` 写入：
+
+```text
+logs/<时间戳>/
+```
+
+TensorBoard 测试脚本写入独立目录：
+
+```text
+runs/tensorboard/
+```
+
+这样测试日志和真实训练日志不会混在一起。
+
+### 8.1 写入内容
+
+脚本核心逻辑：
+
+```python
+writer = SummaryWriter(log_dir='./runs/tensorboard')
+
+for step in range(100):
+    writer.add_scalar('aaa/loss', step, step)
+    writer.add_scalar('aaa/accuracy', step**2, step)
+    time.sleep(1)
+
+writer.close()
+```
+
+它会写入两条标量曲线：
+
+| 曲线名 | 当前写入值 | 作用 |
+| --- | --- | --- |
+| `aaa/loss` | `step` | 线性增长曲线，用来确认标量能正常显示。 |
+| `aaa/accuracy` | `step**2` | 平方增长曲线，用来确认多条曲线能正常显示。 |
+
+这里的 `loss` 和 `accuracy` 都只是测试数据，没有真实模型含义。
+
+### 8.2 查看方式
+
+运行测试脚本：
+
+```bash
+python test/test-tensorboard.py
+```
+
+查看 TensorBoard：
+
+```bash
+tensorboard --logdir runs
+```
+
+如果页面中能看到 `aaa/loss` 和 `aaa/accuracy`，说明 TensorBoard 的 event 写入和读取链路正常。
+
+---
+
+## 9. 推理模块：`src/predict.py`
+
+`predict.py` 负责使用训练好的 `best_model.pt` 生成英文翻译。
+
+核心函数：
+
+| 函数 | 作用 |
+| --- | --- |
+| `predict_batch()` | 接收已经 padding 的中文 id batch，返回每条样本预测出的英文 token id 列表。 |
+| `predict()` | 接收中文字符串或字符串列表，完成编码、batch 推理和英文解码。 |
+
+### 9.1 推理和训练的区别
+
+训练时有真实英文句子，所以可以构造：
+
+```text
+decoder_input = <sos> I love you
+label         = I love you <eos>
+```
+
+推理时没有真实英文句子，只能让模型自己一步一步生成：
+
+```text
+第 0 步: decoder_inputs = [<sos>]
+第 1 步: 模型预测 I，拼接得到 [<sos>, I]
+第 2 步: 模型预测 love，拼接得到 [<sos>, I, love]
+...
+直到生成 <eos> 或达到 MAX_STEPS
+```
+
+### 9.2 `predict_batch()` 流程
 
 ```mermaid
 flowchart TD
-    A["一个 batch 的样本"]
+    A["encoder_inputs<br/>中文 id batch"] --> B["移动到 device"]
+    B --> C["model.eval + no_grad"]
+    C --> D["构造 src_key_padding_mask"]
+    D --> E["model.encode<br/>得到 memory"]
+    E --> F["decoder_inputs 初始化为 SOS"]
+    F --> G["循环 MAX_STEPS"]
+    G --> H["构造 tgt_mask"]
+    H --> I["model.decode"]
+    I --> J["取最后一个位置 logits"]
+    J --> K["argmax 得到 next_token_ids"]
+    K --> L["拼接到 decoder_inputs"]
+    L --> M["检查是否生成 EOS"]
+    M -->|未全部完成| G
+    M -->|全部完成或到上限| N["去掉 SOS/EOS<br/>返回预测 token id"]
+```
+
+关键代码：
+
+```python
+decoder_inputs = torch.full(
+    size=[batch_size, 1],
+    fill_value=en_tokenizer.sos_token_id,
+    device=device
+)
+
+for step in range(MAX_STEPS):
+    tgt_mask = model.transformer.generate_square_subsequent_mask(
+        sz=decoder_inputs.shape[-1],
+        device=device
+    )
+    logits = model.decode(memory, decoder_inputs, tgt_mask, src_key_padding_mask)
+    next_token_logits = logits[:, -1, :]
+    next_token_ids = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    decoder_inputs = torch.cat([decoder_inputs, next_token_ids], dim=-1)
+```
+
+当前解码策略是**贪心解码**：每一步直接选择 logits 最大的 token。它实现简单，但不一定得到全局最优句子；后续可以扩展 beam search。
+
+### 9.3 `predict()` 的输入输出
+
+`predict()` 支持两种输入：
+
+```python
+predict('我喜欢你。', model, zh_tokenizer, en_tokenizer, device)
+predict(['我喜欢你。', '我喜欢打篮球。'], model, zh_tokenizer, en_tokenizer, device)
+```
+
+如果传入单个字符串，就返回单个英文字符串；如果传入字符串列表，就返回英文字符串列表。
+
+---
+
+## 10. 评估模块：`src/evaluate.py`
+
+`evaluate.py` 负责在测试集上计算 BLEU 分数。
+
+### 10.1 当前流程
+
+```mermaid
+flowchart TD
+    A["加载 tokenizer"] --> B["创建 TranslationModel"]
+    B --> C["加载 models/best_model.pt"]
+    C --> D["读取测试集 DataLoader"]
+    D --> E["遍历测试 batch"]
+    E --> F["predict_batch 生成预测 token ids"]
+    E --> G["从 labels 中截取参考答案"]
+    F --> H["all_predictions"]
+    G --> I["all_references"]
+    H --> J["corpus_bleu"]
+    I --> J
+    J --> K["BLEU 分数"]
+```
+
+### 10.2 BLEU 输入格式
+
+NLTK 的 `corpus_bleu()` 需要：
+
+```python
+all_predictions = [
+    [预测 token id, 预测 token id, ...],
+    ...
+]
+
+all_references = [
+    [[参考 token id, 参考 token id, ...]],
+    ...
+]
+```
+
+所以当前代码会：
+
+1. 调用 `predict_batch()` 得到当前 batch 的预测 token id；
+2. 从 `labels` 中截取 `<eos>` 前面的真实英文 token id；
+3. 把预测和参考答案分别加入 `all_predictions` 和 `all_references`；
+4. 最后调用 `corpus_bleu(all_references, all_predictions)`。
+
+### 10.3 和 `predict.py` 的关系
+
+`evaluate.py` 不重复写解码逻辑，而是复用：
+
+```python
+from src.predict import predict_batch
+```
+
+这样可以保证“单句推理”和“测试集评估”使用同一套生成逻辑。
+
+---
+
+## 11. 当前完整数据流
+
+```mermaid
+flowchart TD
+    A["一个 batch 的训练样本"]
 
     A --> B["encoder_inputs<br/>中文 id 矩阵<br/>batch x src_len"]
     A --> C["decoder_inputs<br/>英文前缀 id 矩阵<br/>batch x tgt_len"]
@@ -704,21 +900,27 @@ flowchart TD
     N --> O["loss"]
     O --> P["backward"]
     P --> Q["optimizer step"]
+    Q --> R["保存最佳模型"]
 ```
 
-这张图对应后续完整训练循环中的核心逻辑：
+训练后推理数据流：
 
-1. `encoder_inputs` 给 encoder 看中文；
-2. `decoder_inputs` 给 decoder 看英文前缀；
-3. `labels` 是 decoder 每个位置应该预测的答案；
-4. `src_key_padding_mask` 避免模型关注中文 padding；
-5. `tgt_mask` 避免 decoder 偷看未来英文；
-6. `logits` 和 `labels` 对齐计算 loss；
-7. loss 反向传播更新模型参数。
+```mermaid
+flowchart TD
+    A["中文文本"] --> B["zh_tokenizer.encode"]
+    B --> C["pad_sequence"]
+    C --> D["model.encode 得到 memory"]
+    D --> E["以 SOS 初始化 decoder_inputs"]
+    E --> F["循环 decode + argmax"]
+    F --> G["生成英文 token id"]
+    G --> H["去掉 SOS/EOS"]
+    H --> I["en_tokenizer.decode"]
+    I --> J["英文翻译结果"]
+```
 
 ---
 
-## 9. 方法表
+## 12. 方法表
 
 | 方法/函数 | 所属文件/类 | 作用 |
 | --- | --- | --- |
@@ -737,14 +939,19 @@ flowchart TD
 | `PositionEncoding.forward()` | `src/model.py` | 给 embedding 加位置编码。 |
 | `TranslationModel.forward()` | `src/model.py` | 完整 encoder-decoder 前向传播。 |
 | `TranslationModel.encode()` | `src/model.py` | 编码中文源端序列。 |
-| `TranslationModel.decode()` | `src/model.py` | 解码英文目标端序列。 |
-| `train()` | `src/train.py` | 初始化 device、tokenizer、model、dataloader、loss、optimizer。 |
+| `TranslationModel.decode()` | `src/model.py` | 根据 encoder memory 和英文前缀解码下一步分布。 |
+| `train_one_epoch()` | `src/train.py` | 训练一个 epoch，返回平均 loss。 |
+| `train()` | `src/train.py` | 初始化训练对象，执行多轮训练，记录 TensorBoard，并保存最佳模型。 |
+| `test/test-tensorboard.py` | `test/test-tensorboard.py` | 写入两条测试标量曲线，用于验证 TensorBoard 环境。 |
+| `predict_batch()` | `src/predict.py` | 对中文 id batch 做贪心解码，返回英文 token id 序列。 |
+| `predict()` | `src/predict.py` | 对中文字符串或字符串列表生成英文翻译。 |
+| `evaluate()` | `src/evaluate.py` | 在测试集上推理并计算 BLEU 分数。 |
 
 ---
 
-## 10. 关键变量表
+## 13. 关键变量表
 
-### 10.1 词表与 tokenizer
+### 13.1 词表与 tokenizer
 
 | 变量 | 位置 | 作用 |
 | --- | --- | --- |
@@ -757,7 +964,7 @@ flowchart TD
 | `word2id` | `BaseTokenizer` | token 到 id 的映射。 |
 | `id2word` | `BaseTokenizer` | id 到 token 的映射。 |
 
-### 10.2 数据集张量
+### 13.2 数据集张量
 
 | 变量 | 位置 | 形状 | 作用 |
 | --- | --- | --- | --- |
@@ -768,7 +975,7 @@ flowchart TD
 | `decoder_inputs_tensor` | `collate_fn` | `[batch_size, tgt_len]` | batch 英文 decoder 输入。 |
 | `labels_tensor` | `collate_fn` | `[batch_size, tgt_len]` | batch 英文监督标签。 |
 
-### 10.3 模型张量
+### 13.3 模型张量
 
 | 变量 | 位置 | 形状 | 作用 |
 | --- | --- | --- | --- |
@@ -777,27 +984,44 @@ flowchart TD
 | `tgt_embed` | `TranslationModel.decode()` | `[batch_size, tgt_len, DIM_MODEL]` | 英文 decoder 输入 embedding + 位置编码。 |
 | `output` | `TranslationModel.decode()` | `[batch_size, tgt_len, en_vocab_size]` | 英文词表 logits。 |
 
-![](https://blogtryhardzhang214top.oss-cn-shenzhen.aliyuncs.com/blogcontentimage/20260617093049081.png)
+### 13.4 训练与推理变量
 
-## 11. 当前还需要继续补充的训练逻辑
+| 变量 | 位置 | 作用 |
+| --- | --- | --- |
+| `src_key_padding_mask` | `train_one_epoch()` / `predict_batch()` | 标记中文 padding 位置，避免 encoder 和 cross-attention 关注无效 token。 |
+| `tgt_mask` | `train_one_epoch()` / `predict_batch()` | decoder 因果 mask，防止当前位置看到未来 token。 |
+| `outputs` | `train_one_epoch()` | 模型输出 logits，用于计算交叉熵。 |
+| `avg_loss` | `train()` | 当前 epoch 的平均训练损失。 |
+| `best_loss` | `train()` | 历史最低平均损失，用于判断是否保存最佳模型。 |
+| `decoder_inputs` | `predict_batch()` | 推理时已生成的英文前缀，初始只有 `<sos>`。 |
+| `next_token_ids` | `predict_batch()` | 当前步通过 `argmax` 选出的下一个英文 token id。 |
+| `is_finish` | `predict_batch()` | 标记 batch 中每条样本是否已经生成 `<eos>`。 |
+| `all_predictions` | `evaluate()` | 全部测试样本的预测 token id 序列。 |
+| `all_references` | `evaluate()` | 全部测试样本的参考答案 token id 序列，供 BLEU 使用。 |
 
-`train.py` 当前只完成了训练对象初始化，还没有真正执行训练。后续完整训练循环通常需要补：
+---
 
-1. 遍历 epoch；
-2. 遍历 dataloader；
-3. 把 `encoder_inputs`、`decoder_inputs`、`labels` 移动到 `device`；
-4. 构造：
-   - `src_key_padding_mask = encoder_inputs == zh_tokenizer.pad_token_id`；
-   - `tgt_mask = nn.Transformer.generate_square_subsequent_mask(tgt_len)`；
-5. 调用模型：
-   ```python
-   logits = model(encoder_inputs, src_key_padding_mask, decoder_inputs, tgt_mask)
-   ```
-6. 调整 logits/labels 形状后计算 loss；
-7. `loss.backward()`；
-8. `optimizer.step()`；
-9. 保存模型。
+## 14. 常用运行顺序
+
+推荐按下面顺序运行：
+
+```bash
+# 1. 预处理原始平行语料，生成词表和 JSONL 数据
+python -m src.process
+
+# 2. 训练模型，保存 logs 和 models/best_model.pt
+python -m src.train
+
+# 3. 单独测试 TensorBoard 写入是否正常，生成 runs/tensorboard/
+python test/test-tensorboard.py
+
+# 4. 使用 best_model.pt 做简单翻译测试
+python -m src.predict
+
+# 5. 在测试集上计算 BLEU
+python -m src.evaluate
+```
 
 一句话概括：
 
-> 当前代码已经打通了“原始语料 -> 词表 -> id 数据 -> DataLoader -> 模型初始化”的主链路；下一步主要是补全 `train.py` 中的真实训练循环。
+> 当前代码已经打通了“原始语料 -> 词表 -> id 数据 -> DataLoader -> Transformer 训练 -> 最佳模型保存 -> 推理 -> BLEU 评估”的完整入门链路。
