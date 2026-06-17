@@ -5,50 +5,66 @@
 当前项目目标是构建一个入门版中译英 Transformer 训练链路：
 
 ```text
-原始英中平行语料 -> 构建词表 -> 编码成 token id -> DataLoader -> Transformer 模型初始化/训练
+原始英中平行语料 -> 构建词表 -> 编码成 token id -> DataLoader -> Transformer 训练 -> TensorBoard 日志/最佳模型保存
 ```
 
 ---
 
-## 1. 当前核心模块总览
+## 1. 当前核心逻辑总览
+
+这张图不按“哪个文件调用哪个文件”来画，而是按**一条翻译样本在训练中如何变化**来理解：
 
 ```mermaid
 flowchart TD
-    A[src/config.py<br/>路径/训练/模型配置] --> B[src/process.py<br/>数据预处理]
-    A --> C[src/dataset.py<br/>Dataset/DataLoader]
-    A --> D[src/model.py<br/>Transformer 模型]
-    A --> E[src/train.py<br/>训练入口]
+    A["一条平行语料<br/>中文句子 zh_text<br/>英文句子 en_text"]
 
-    F[src/tokenizer.py<br/>分词/词表/token id] --> B
-    F --> E
+    A --> B["训练集语料"]
+    B --> C["统计中文 token<br/>统计英文 token"]
+    C --> D["中文词表 zh_vocab<br/>token 到 id"]
+    C --> E["英文词表 en_vocab<br/>token 到 id"]
 
-    B --> G[models/zh_vocab.txt]
-    B --> H[models/en_vocab.txt]
-    B --> I[data/processed/train.jsonl]
-    B --> J[data/processed/test.jsonl]
+    A --> F["源端中文处理"]
+    F --> F1["按字符切分<br/>我 爱 北 京"]
+    F1 --> F2["查中文词表"]
+    D --> F2
+    F2 --> F3["encoder_input<br/>中文 id 序列"]
 
-    I --> C
-    J --> C
-    C --> K[encoder_inputs]
-    C --> L[decoder_inputs]
-    C --> M[labels]
+    A --> G["目标端英文处理"]
+    G --> G1["Treebank 分词<br/>I love Beijing ."]
+    G1 --> G2["加入序列边界<br/>SOS I love Beijing . EOS"]
+    G2 --> G3["查英文词表"]
+    E --> G3
+    G3 --> G4["完整英文 id 序列"]
 
-    G --> E
-    H --> E
-    E --> D
-    K --> D
-    L --> D
-    D --> N[logits<br/>batch_size × tgt_len × en_vocab_size]
+    G4 --> H1["decoder_input<br/>英文序列去掉最后一个 token"]
+    G4 --> H2["label<br/>英文序列去掉第一个 token"]
+
+    F3 --> I["按 batch padding"]
+    H1 --> I
+    H2 --> I
+
+    I --> J["Transformer encoder-decoder"]
+    J --> K["logits<br/>每个位置预测英文词表分布"]
+    K --> L["和 label 计算 loss"]
+    L --> M["反向传播更新参数"]
 ```
+
+核心理解：
+
+- 中文句子是**源端输入**，进入 encoder；
+- 英文句子是**目标端监督信号**，先加 `<sos>/<eos>`，再拆成 `decoder_input` 和 `label`；
+- `decoder_input` 告诉模型“目前已经看到了什么英文前缀”；
+- `label` 告诉模型“下一步应该预测什么 token”；
+- 模型输出的 logits 会和 `label` 对齐计算损失。
 
 | 模块 | 核心作用 | 关键输出/对象 |
 | --- | --- | --- |
-| `src/config.py` | 集中管理路径、训练参数、模型参数 | `DATA_DIR`、`MODELS_DIR`、`BATCH_SIZE`、`DIM_MODEL` 等 |
+| `src/config.py` | 集中管理路径、训练参数、模型参数 | `DATA_DIR`、`MODELS_DIR`、`LOGS_DIR`、`BATCH_SIZE`、`NUM_EPOCHS`、`DIM_MODEL` 等 |
 | `src/tokenizer.py` | 构建词表，完成文本、token、id 之间的转换 | `ChineseTokenizer`、`EnglishTokenizer`、`vocab_size` |
 | `src/process.py` | 读取原始语料，划分数据集，构建词表，保存 id 数据 | `zh_vocab.txt`、`en_vocab.txt`、`train.jsonl`、`test.jsonl` |
 | `src/dataset.py` | 读取 id 数据，构造 encoder/decoder 输入和 label | `encoder_inputs`、`decoder_inputs`、`labels` |
 | `src/model.py` | 定义 Transformer 中译英模型 | `TranslationModel` |
-| `src/train.py` | 加载词表、创建模型、创建 DataLoader、初始化 loss 和 optimizer | `model`、`dataloader`、`loss_fn`、`optimizer` |
+| `src/train.py` | 加载词表、创建模型、执行训练循环、写入 TensorBoard、保存最佳模型 | `avg_loss`、`logs/<timestamp>/`、`best_model.pt` |
 
 ---
 
@@ -62,8 +78,8 @@ flowchart TD
 | --- | --- | --- |
 | `ROOT_DIR` | `Path(__file__).resolve().parents[1]` | 项目根目录。 |
 | `DATA_DIR` | `ROOT_DIR / 'data'` | 数据目录，包含 `raw/` 和 `processed/`。 |
-| `MODELS_DIR` | `ROOT_DIR / 'models'` | 当前用于保存词表，后续也可保存模型 checkpoint。 |
-| `LOGS_DIR` | `ROOT_DIR / 'logs'` | 日志输出目录。 |
+| `MODELS_DIR` | `ROOT_DIR / 'models'` | 保存词表文件和训练过程中产生的最佳模型权重。 |
+| `LOGS_DIR` | `ROOT_DIR / 'logs'` | TensorBoard 训练日志目录，每次训练会创建一个按时间命名的子目录。 |
 
 ### 2.2 训练参数
 
@@ -89,43 +105,20 @@ flowchart TD
 ### 3.1 类关系
 
 ```mermaid
-classDiagram
-    class BaseTokenizer {
-        +pad_token
-        +unk_token
-        +sos_token
-        +eos_token
-        +vocab
-        +vocab_size
-        +word2id
-        +id2word
-        +pad_token_id
-        +unk_token_id
-        +sos_token_id
-        +eos_token_id
-        +__len__()
-        +build_vocab()
-        +from_vocab()
-        +tokenize()
-        +detokenize()
-        +encode()
-        +decode()
-    }
+flowchart TD
+    B["BaseTokenizer<br/>通用词表和编码逻辑"]
+    B --> B1["特殊 token<br/>PAD UNK SOS EOS"]
+    B --> B2["词表属性<br/>vocab 和 vocab_size"]
+    B --> B3["映射关系<br/>word2id 和 id2word"]
+    B --> B4["通用方法<br/>build_vocab from_vocab encode decode"]
 
-    class ChineseTokenizer {
-        +tokenize()
-        +detokenize()
-    }
+    B --> C["ChineseTokenizer<br/>中文规则"]
+    C --> C1["tokenize<br/>按字符切分"]
+    C --> C2["detokenize<br/>直接拼接字符"]
 
-    class EnglishTokenizer {
-        +tokenizer
-        +detokenizer
-        +tokenize()
-        +detokenize()
-    }
-
-    BaseTokenizer <|-- ChineseTokenizer
-    BaseTokenizer <|-- EnglishTokenizer
+    B --> E["EnglishTokenizer<br/>英文规则"]
+    E --> E1["tokenize<br/>Treebank 分词"]
+    E --> E2["detokenize<br/>Treebank 还原"]
 ```
 
 ### 3.2 `BaseTokenizer` 的职责
@@ -191,16 +184,16 @@ en_vocab_size = en_tokenizer.vocab_size
 
 ```mermaid
 sequenceDiagram
-    participant P as process.py
-    participant T as Tokenizer 类
-    participant F as vocab.txt
+    participant P as process
+    participant T as Tokenizer
+    participant F as vocab_file
 
     P->>T: build_vocab(sentences, vocab_file)
     loop 每个句子
         T->>T: tokenize(sentence)
         T->>T: unique_tokens.update(tokens)
     end
-    T->>T: 加入 <pad>/<unk>/<sos>/<eos>
+    T->>T: 加入 PAD UNK SOS EOS
     T->>T: sorted(unique_tokens)
     T->>F: 写入词表文件
 ```
@@ -262,16 +255,16 @@ EnglishTokenizer(vocab_list)
 
 ```mermaid
 sequenceDiagram
-    participant U as 调用者
+    participant U as caller
     participant T as tokenizer
     participant M as word2id
 
-    U->>T: encode(sentence, add_sos_eos=True/False)
+    U->>T: encode(sentence, add_sos_eos)
     T->>T: tokenize(sentence)
-    T->>T: 可选添加 <sos>/<eos>
+    T->>T: 可选添加 SOS 和 EOS
     T->>M: 查询每个 token 的 id
     M-->>T: id 列表
-    T-->>U: list[int]
+    T-->>U: list of int
 ```
 
 中文例子：
@@ -320,32 +313,45 @@ data/raw/cmn.txt
 
 ```mermaid
 flowchart TD
-    A[data/raw/cmn.txt] --> B[pd.read_csv]
-    B --> C[保留 en/zh 两列]
-    C --> D[dropna]
-    D --> E[train_test_split]
-    E --> F[train_df]
-    E --> G[test_df]
+    A["原始平行句子<br/>zh_text 和 en_text"]
 
-    F --> H[ChineseTokenizer.build_vocab]
-    F --> I[EnglishTokenizer.build_vocab]
-    H --> J[models/zh_vocab.txt]
-    I --> K[models/en_vocab.txt]
+    subgraph V["建立查表规则"]
+        A --> V1["只看训练集"]
+        V1 --> V2["中文分词<br/>统计唯一字符"]
+        V1 --> V3["英文分词<br/>统计唯一单词和标点"]
+        V2 --> V4["中文词表<br/>字符到 id"]
+        V3 --> V5["英文词表<br/>token 到 id"]
+    end
 
-    J --> L[ChineseTokenizer.from_vocab]
-    K --> M[EnglishTokenizer.from_vocab]
+    subgraph E["把文本变成数字"]
+        A --> E1["中文源句子"]
+        E1 --> E2["字符级 tokenize"]
+        E2 --> E3["查中文词表"]
+        V4 --> E3
+        E3 --> E4["zh ids<br/>encoder 看到的内容"]
 
-    L --> N[zh encode<br/>add_sos_eos=False]
-    M --> O[en encode<br/>add_sos_eos=True]
+        A --> E5["英文目标句子"]
+        E5 --> E6["英文 tokenize"]
+        E6 --> E7["加入 SOS 和 EOS"]
+        E7 --> E8["查英文词表"]
+        V5 --> E8
+        E8 --> E9["en ids<br/>完整目标序列"]
+    end
 
-    F --> N
-    G --> N
-    F --> O
-    G --> O
+    subgraph T["拆分目标序列"]
+        E9 --> T1["decoder_input<br/>英文序列去掉最后一个 token"]
+        E9 --> T2["label<br/>英文序列去掉第一个 token"]
+    end
 
-    N --> P[data/processed/train.jsonl/test.jsonl]
-    O --> P
+    E4 --> O["保存一条训练样本<br/>包含 zh ids 和 en ids"]
+    E9 --> O
 ```
+
+这张图的重点不是“保存到哪个文件”，而是三层逻辑：
+
+1. 先用训练集建立词表，也就是建立 `token -> id` 的查表规则；
+2. 再把中文源句子和英文目标句子都变成整数 id；
+3. 训练时英文目标序列会被拆成 decoder 输入和 label。
 
 ### 4.3 核心代码含义
 
@@ -515,17 +521,47 @@ self.register_buffer('pe', pe)
 
 ```mermaid
 flowchart TD
-    A[src<br/>中文 token id] --> B[zh_embedding]
-    B --> C[position_encoding]
-    C --> D[Transformer encoder]
-    D --> E[memory]
+    A["中文 id 序列<br/>encoder_input"] --> B["中文 Embedding<br/>把 id 变成向量"]
+    B --> C["加位置编码<br/>让模型知道顺序"]
+    C --> D["Transformer Encoder"]
+    D --> E["memory<br/>整句中文的上下文表示"]
 
-    F[tgt<br/>英文 decoder input id] --> G[en_embedding]
-    G --> H[position_encoding]
-    H --> I[Transformer decoder]
-    E --> I
-    I --> J[linear]
-    J --> K[logits<br/>英文词表分布]
+    F["英文前缀 id 序列<br/>decoder_input"] --> G["英文 Embedding<br/>把 id 变成向量"]
+    G --> H["加位置编码"]
+    H --> I["Masked Self Attention<br/>只能看当前位置之前的英文"]
+    E --> J["Cross Attention<br/>参考中文语义"]
+    I --> J
+    J --> K["Decoder 输出隐藏状态"]
+    K --> L["Linear 分类层"]
+    L --> M["logits<br/>每个位置对英文词表打分"]
+
+    N["label<br/>真正的下一个英文 token"] --> O["CrossEntropyLoss"]
+    M --> O
+```
+
+理解这张图时可以把模型看成在做一件事：
+
+> 给定中文整句 + 已经生成的英文前缀，预测英文的下一个 token。
+
+例如目标句子是：
+
+```text
+<sos> I love you <eos>
+```
+
+训练时某些位置的关系是：
+
+| decoder 已看到 | label 要预测 |
+| --- | --- |
+| `<sos>` | `I` |
+| `<sos> I` | `love` |
+| `<sos> I love` | `you` |
+| `<sos> I love you` | `<eos>` |
+
+所以 decoder 不是一次“直接背答案”，而是在每个位置学习：
+
+```text
+中文语义 + 英文前缀 -> 下一个英文 token
 ```
 
 初始化参数：
@@ -571,13 +607,13 @@ return output
 
 ```mermaid
 flowchart TD
-    A[选择 device<br/>cuda/cpu] --> B[加载 zh/en tokenizer]
-    B --> C[读取 vocab_size 和 pad_token_id]
-    C --> D[创建 TranslationModel]
-    D --> E[model.to(device)]
-    E --> F[get_dataloader]
-    F --> G[CrossEntropyLoss]
-    G --> H[Adam optimizer]
+    A["选择 device<br/>cuda 或 cpu"] --> B["加载 zh 和 en tokenizer"]
+    B --> C["读取 vocab_size 和 pad_token_id"]
+    C --> D["创建 TranslationModel"]
+    D --> E["移动模型到 device"]
+    E --> F["创建 DataLoader"]
+    F --> G["创建 CrossEntropyLoss"]
+    G --> H["创建 Adam optimizer"]
 ```
 
 核心代码：
@@ -639,31 +675,46 @@ ignore_index = 0
 
 ```mermaid
 flowchart TD
-    A[data/raw/cmn.txt<br/>原始文本] --> B[src/process.py]
-    B --> C[train_test_split]
-    C --> D[训练集构建词表]
-    D --> E[models/zh_vocab.txt]
-    D --> F[models/en_vocab.txt]
+    A["一个 batch 的样本"]
 
-    E --> G[ChineseTokenizer.from_vocab]
-    F --> H[EnglishTokenizer.from_vocab]
-    G --> I[中文 encode<br/>不加 sos/eos]
-    H --> J[英文 encode<br/>加 sos/eos]
-    I --> K[data/processed/train.jsonl]
-    J --> K
+    A --> B["encoder_inputs<br/>中文 id 矩阵<br/>batch x src_len"]
+    A --> C["decoder_inputs<br/>英文前缀 id 矩阵<br/>batch x tgt_len"]
+    A --> D["labels<br/>英文答案 id 矩阵<br/>batch x tgt_len"]
 
-    K --> L[src/dataset.py]
-    L --> M[encoder_input = zh]
-    L --> N[decoder_input = en[:-1]]
-    L --> O[label = en[1:]]
+    B --> E["src_key_padding_mask<br/>标记中文 padding 位置"]
+    C --> F["tgt_mask<br/>遮住未来英文 token"]
 
-    M --> P[src/model.py<br/>Transformer encoder]
-    N --> Q[src/model.py<br/>Transformer decoder]
-    P --> Q
-    Q --> R[linear]
-    R --> S[logits]
-    S --> T[CrossEntropyLoss]
+    B --> G["Encoder<br/>理解整句中文"]
+    E --> G
+    G --> H["memory<br/>中文上下文表示"]
+
+    C --> I["Decoder<br/>根据英文前缀生成预测"]
+    F --> I
+    H --> I
+    E --> I
+
+    I --> J["Linear"]
+    J --> K["logits<br/>batch x tgt_len x en_vocab_size"]
+
+    K --> L["reshape logits"]
+    D --> M["reshape labels"]
+    L --> N["CrossEntropyLoss"]
+    M --> N
+
+    N --> O["loss"]
+    O --> P["backward"]
+    P --> Q["optimizer step"]
 ```
+
+这张图对应后续完整训练循环中的核心逻辑：
+
+1. `encoder_inputs` 给 encoder 看中文；
+2. `decoder_inputs` 给 decoder 看英文前缀；
+3. `labels` 是 decoder 每个位置应该预测的答案；
+4. `src_key_padding_mask` 避免模型关注中文 padding；
+5. `tgt_mask` 避免 decoder 偷看未来英文；
+6. `logits` 和 `labels` 对齐计算 loss；
+7. loss 反向传播更新模型参数。
 
 ---
 
@@ -726,7 +777,7 @@ flowchart TD
 | `tgt_embed` | `TranslationModel.decode()` | `[batch_size, tgt_len, DIM_MODEL]` | 英文 decoder 输入 embedding + 位置编码。 |
 | `output` | `TranslationModel.decode()` | `[batch_size, tgt_len, en_vocab_size]` | 英文词表 logits。 |
 
----
+![](https://blogtryhardzhang214top.oss-cn-shenzhen.aliyuncs.com/blogcontentimage/20260617093049081.png)
 
 ## 11. 当前还需要继续补充的训练逻辑
 

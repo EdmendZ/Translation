@@ -12,15 +12,21 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 # 数据目录：raw/ 保存原始语料，processed/ 保存预处理后的 JSON Lines 数据。
 DATA_DIR = ROOT_DIR / 'data'
 
-# 模型目录：当前用于保存词表文件，后续也可保存模型权重和 checkpoint。
+# 模型目录：保存词表文件和训练过程中产生的最佳模型权重。
 MODELS_DIR = ROOT_DIR / 'models'
 
-# 日志目录：用于保存训练日志、评估日志等。
+# 日志目录：SummaryWriter 会在这里创建按时间命名的 TensorBoard 日志子目录。
 LOGS_DIR = ROOT_DIR / 'logs'
 
 # 训练参数
 # 每个 batch 的样本数。调大可以提升吞吐，调小可以降低显存占用。
 BATCH_SIZE = 64
+
+# Adam 优化器学习率。
+LEARNING_RATE = 1e-3
+
+# 完整遍历训练集的轮数。train.py 会在每个 epoch 后记录 loss 并尝试保存最佳模型。
+NUM_EPOCHS = 30
 
 # 模型参数
 # Transformer 中 token embedding 和位置编码的维度。
@@ -35,6 +41,3 @@ NUM_DECODER_LAYERS = 2
 
 # 前馈网络隐藏层维度，常见设置是 4 * DIM_MODEL。
 DIM_FEEDFORWARD = 4 * DIM_MODEL
-
-# Adam 优化器学习率。
-LEARNING_RATE = 1e-3
