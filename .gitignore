@@ -43,6 +43,7 @@ models/
 logs/
 runs/
 checkpoints/
+docs/
 *.pt
 *.pth
 *.ckpt
